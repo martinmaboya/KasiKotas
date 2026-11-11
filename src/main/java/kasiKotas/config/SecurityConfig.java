@@ -91,7 +91,8 @@ public class SecurityConfig {
                 "/api/auth/oauth/status",
                 "/api/auth/passkey/register/options",
                 "/api/auth/passkey/register/verify",
-                "/api/yoco/webhook"
+                "/api/yoco/webhook",
+                "/api/automation/reset-daily-limit"
             ).permitAll()
              .anyRequest().authenticated()
                 )
