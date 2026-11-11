@@ -16,13 +16,19 @@ import kasiKotas.repository.ProductExtraRequirementRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.cache.annotation.CacheEvict;
 import org.springframework.cache.annotation.Cacheable;
 import org.springframework.dao.PessimisticLockingFailureException;
+import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.util.StringUtils;
+import org.springframework.web.client.RestTemplate;
+import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
 
 import java.time.LocalDateTime;
 import java.security.MessageDigest;
@@ -71,8 +77,11 @@ public class OrderService {
     private final BankDetailsService bankDetailsService;
     private final DailyOrderLimitService dailyOrderLimitService;
     private final PromoCodeService promoCodeService;
-
     private final ObjectMapper objectMapper;
+    private final RestTemplate restTemplate = new RestTemplate();
+
+    @Value("${n8n.order-webhook-url:}")
+    private String n8nOrderWebhookUrl;
 
     @Autowired
     public OrderService(
@@ -536,7 +545,41 @@ public class OrderService {
                 order.getOrderItems()
         );
 
+        // Notify n8n asynchronously — fires and forgets, never blocks or fails the order
+        fireN8nOrderWebhook(savedOrder);
+
         return savedOrder;
+    }
+
+    /**
+     * Fires a webhook to n8n after a new order is saved.
+     * Runs on a separate thread so it never slows down or breaks the order flow.
+     * If n8n is unreachable the error is logged and silently ignored.
+     */
+    @Async
+    public void fireN8nOrderWebhook(Order order) {
+        if (n8nOrderWebhookUrl == null || n8nOrderWebhookUrl.isBlank()) {
+            return;
+        }
+        try {
+            Map<String, Object> payload = new HashMap<>();
+            payload.put("orderId", order.getId());
+            payload.put("customerName", order.getUser().getFirstName() + " " + order.getUser().getLastName());
+            payload.put("customerEmail", order.getUser().getEmail());
+            payload.put("totalAmount", order.getTotalAmount());
+            payload.put("paymentMethod", order.getPaymentMethod() != null ? order.getPaymentMethod().name() : "UNKNOWN");
+            payload.put("deliveryMethod", order.getDeliveryMethod());
+            payload.put("orderDate", order.getOrderDate() != null ? order.getOrderDate().toString() : null);
+            payload.put("itemCount", order.getOrderItems() != null ? order.getOrderItems().size() : 0);
+
+            HttpHeaders headers = new HttpHeaders();
+            headers.setContentType(MediaType.APPLICATION_JSON);
+
+            restTemplate.postForEntity(n8nOrderWebhookUrl, new HttpEntity<>(payload, headers), String.class);
+            log.info("n8n order webhook fired for order ID: {}", order.getId());
+        } catch (Exception e) {
+            log.warn("n8n order webhook failed for order ID: {} — {}", order.getId(), e.getMessage());
+        }
     }
 
         /**
