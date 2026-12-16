@@ -1105,16 +1105,25 @@ public class OrderService {
                     Order saved =
                             orderRepository.save(order);
 
-                    if (newStatus == Order.OrderStatus.READY
-                            && saved.getUser() != null) {
+                    if (newStatus == Order.OrderStatus.READY) {
 
                         try {
 
-                            emailService.sendOrderReadyEmail(
-                                    saved.getUser().getEmail(),
-                                    saved.getUser().getFirstName(),
-                                    saved.getId()
-                            );
+                            if (saved.getUser() != null) {
+                                // Authenticated user — send to their account email
+                                emailService.sendOrderReadyEmail(
+                                        saved.getUser().getEmail(),
+                                        saved.getUser().getFirstName(),
+                                        saved.getId()
+                                );
+                            } else if (StringUtils.hasText(saved.getGuestEmail())) {
+                                // Guest order — send to the email they provided at checkout
+                                emailService.sendOrderReadyEmail(
+                                        saved.getGuestEmail(),
+                                        saved.getGuestName(),
+                                        saved.getId()
+                                );
+                            }
 
                         } catch (Exception e) {
 
