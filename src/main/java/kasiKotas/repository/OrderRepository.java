@@ -93,4 +93,11 @@ public interface OrderRepository extends JpaRepository<Order, Long> {
     boolean hasCompletedOrderWithProduct(@Param("userId") Long userId, @Param("productId") Long productId);
 
     Optional<Order> findByOrderNumber(String orderNumber);
+
+    @Query("SELECT DISTINCT o FROM Order o LEFT JOIN FETCH o.orderItems oi WHERE o.guestPhone = :guestPhone AND o.orderDate >= :since AND o.totalAmount = :totalAmount AND o.status <> 'CANCELLED'")
+    List<Order> findRecentPotentialDuplicatesByGuest(
+        @Param("guestPhone") String guestPhone,
+        @Param("since") java.time.LocalDateTime since,
+        @Param("totalAmount") Double totalAmount
+    );
 }

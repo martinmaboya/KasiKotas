@@ -92,7 +92,9 @@ public class SecurityConfig {
                 "/api/auth/passkey/register/options",
                 "/api/auth/passkey/register/verify",
                 "/api/yoco/webhook",
-                "/api/automation/reset-daily-limit"
+                "/api/automation/reset-daily-limit",
+                "/api/orders/guest/place",
+                "/api/orders/track/**"
             ).permitAll()
              .anyRequest().authenticated()
                 )

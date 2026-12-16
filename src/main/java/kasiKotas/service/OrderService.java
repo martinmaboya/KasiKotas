@@ -77,6 +77,7 @@ public class OrderService {
     private final BankDetailsService bankDetailsService;
     private final DailyOrderLimitService dailyOrderLimitService;
     private final PromoCodeService promoCodeService;
+    private final PaymentService paymentService;
     private final ObjectMapper objectMapper;
     private final RestTemplate restTemplate = new RestTemplate();
 
@@ -96,6 +97,7 @@ public class OrderService {
             BankDetailsService bankDetailsService,
             DailyOrderLimitService dailyOrderLimitService,
             PromoCodeService promoCodeService,
+            PaymentService paymentService,
             ObjectMapper objectMapper) {
 
         this.orderRepository = orderRepository;
@@ -109,6 +111,7 @@ public class OrderService {
         this.bankDetailsService = bankDetailsService;
         this.dailyOrderLimitService = dailyOrderLimitService;
         this.promoCodeService = promoCodeService;
+        this.paymentService = paymentService;
         this.objectMapper = objectMapper;
     }
 
@@ -564,8 +567,13 @@ public class OrderService {
         try {
             Map<String, Object> payload = new HashMap<>();
             payload.put("orderId", order.getId());
-            payload.put("customerName", order.getUser().getFirstName() + " " + order.getUser().getLastName());
-            payload.put("customerEmail", order.getUser().getEmail());
+            if (order.getUser() == null) {
+                payload.put("customerName", "Guest");
+                payload.put("customerEmail", "");
+            } else {
+                payload.put("customerName", order.getUser().getFirstName() + " " + order.getUser().getLastName());
+                payload.put("customerEmail", order.getUser().getEmail());
+            }
             payload.put("totalAmount", order.getTotalAmount());
             payload.put("paymentMethod", order.getPaymentMethod() != null ? order.getPaymentMethod().name() : "UNKNOWN");
             payload.put("deliveryMethod", order.getDeliveryMethod());
@@ -1371,5 +1379,374 @@ public class OrderService {
         );
 
         return todaysTotal;
+    }
+
+    /**
+     * Places a guest order without requiring authentication.
+     * Guest orders are always COD. This method never calls createOrder().
+     */
+    @CacheEvict(value = "userOrders", allEntries = true)
+    @Transactional
+    public Order placeGuestOrder(kasiKotas.dto.GuestOrderRequest request) {
+
+        // ---------------------------------------------------------
+        // VALIDATE GUEST DETAILS
+        // ---------------------------------------------------------
+
+        if (request.getGuestName() == null || request.getGuestName().isBlank()) {
+            throw new IllegalArgumentException("Guest name is required.");
+        }
+
+        if (request.getGuestPhone() == null || request.getGuestPhone().isBlank()) {
+            throw new IllegalArgumentException("Guest phone is required.");
+        }
+
+        if (request.getItems() == null || request.getItems().isEmpty()) {
+            throw new IllegalArgumentException("Order must contain at least one item.");
+        }
+
+        // ---------------------------------------------------------
+        // DAILY ORDER LIMIT
+        // ---------------------------------------------------------
+
+        Optional<DailyOrderLimit> limitSnapshot =
+                dailyOrderLimitService.getOrderLimit();
+
+        if (limitSnapshot.isPresent()
+                && limitSnapshot.get().getLimitValue() <= 0) {
+
+            throw new OrderLimitExceededException(
+                    "Sorry, we are sold out today. Please try again tomorrow."
+            );
+        }
+
+        Optional<DailyOrderLimit> limitOptional =
+                dailyOrderLimitService.getOrderLimitForUpdate();
+
+        int kotasInThisOrder = request.getItems()
+                .stream()
+                .mapToInt(item -> item.getQuantity() == null ? 0 : item.getQuantity())
+                .sum();
+
+        if (limitOptional.isPresent()) {
+
+            int limitValue = limitOptional.get().getLimitValue();
+            int totalOrdered = getTodaysKotasOrdered();
+            int remainingCapacity = limitValue - totalOrdered;
+
+            log.info(
+                    "[GuestOrder][DailyLimit] limitValue={}, totalOrdered={}, remaining={}, thisOrder={}",
+                    limitValue, totalOrdered, remainingCapacity, kotasInThisOrder
+            );
+
+            if (remainingCapacity <= 0) {
+                throw new OrderLimitExceededException(
+                        "Sorry, we are sold out today. Please try again tomorrow."
+                );
+            }
+
+            if (kotasInThisOrder > remainingCapacity) {
+                throw new OrderLimitExceededException(
+                        "Sorry, we only have " + remainingCapacity
+                                + " kota left for today. Please reduce your quantity and try again."
+                );
+            }
+        }
+
+        // ---------------------------------------------------------
+        // BUILD ORDER
+        // ---------------------------------------------------------
+
+        Order order = new Order();
+        order.setOrderDate(LocalDateTime.now());
+        order.setStatus(Order.OrderStatus.PENDING);
+        order.setPaymentMethod(PaymentMethod.COD);
+        order.setDeliveryMethod(request.getDeliveryMethod());
+        order.setShippingAddress(request.getDeliveryAddress());
+        order.setPromoCode(request.getPromoCode());
+
+        // ---------------------------------------------------------
+        // SCHEDULED DELIVERY TIME
+        // ---------------------------------------------------------
+
+        if (request.getScheduledDeliveryTime() != null
+                && !request.getScheduledDeliveryTime().isBlank()) {
+
+            String scheduledTimeStr = request.getScheduledDeliveryTime();
+            try {
+                java.time.LocalDateTime scheduledDeliveryTime;
+                if (scheduledTimeStr.length() == 19 && scheduledTimeStr.contains("T")) {
+                    scheduledDeliveryTime = java.time.LocalDateTime.parse(scheduledTimeStr);
+                } else if (scheduledTimeStr.contains("T") && scheduledTimeStr.contains("Z")) {
+                    scheduledDeliveryTime = java.time.LocalDateTime.parse(scheduledTimeStr.replace("Z", ""));
+                } else if (scheduledTimeStr.contains("T") && scheduledTimeStr.contains("+")) {
+                    scheduledDeliveryTime = java.time.LocalDateTime.parse(scheduledTimeStr.substring(0, 19));
+                } else {
+                    scheduledDeliveryTime = java.time.LocalDateTime.parse(scheduledTimeStr);
+                }
+                validateGuestScheduledDeliveryTime(scheduledDeliveryTime);
+                order.setScheduledDeliveryTime(scheduledDeliveryTime);
+            } catch (java.time.format.DateTimeParseException e) {
+                throw new IllegalArgumentException(
+                        "Invalid scheduled delivery time format: " + scheduledTimeStr
+                );
+            }
+        }
+
+        // ---------------------------------------------------------
+        // PROCESS ORDER ITEMS
+        // ---------------------------------------------------------
+
+        List<OrderItem> orderItems = new java.util.ArrayList<>();
+        Map<Long, Integer> extraDemandTotals = new HashMap<>();
+
+        for (kasiKotas.dto.GuestOrderItemRequest itemRequest : request.getItems()) {
+
+            if (itemRequest.getProductId() == null) {
+                throw new IllegalArgumentException("Each order item must have a productId.");
+            }
+
+            Product product = productRepository
+                    .findById(itemRequest.getProductId())
+                    .orElseThrow(() ->
+                            new IllegalArgumentException(
+                                    "Product not found: " + itemRequest.getProductId()
+                            )
+                    );
+
+            if (itemRequest.getQuantity() == null || itemRequest.getQuantity() <= 0) {
+                throw new IllegalArgumentException(
+                        "Quantity for product " + product.getName() + " must be positive."
+                );
+            }
+
+            OrderItem item = new OrderItem();
+            item.setProduct(product);
+            item.setQuantity(itemRequest.getQuantity());
+            item.setPriceAtTimeOfOrder(product.getPrice());
+            item.setCustomizationNotes(itemRequest.getCustomizationNotes());
+            item.setSelectedExtrasJson(itemRequest.getSelectedExtrasJson());
+            item.setSelectedSaucesJson(itemRequest.getSelectedSaucesJson());
+            item.setOrder(order);
+
+            // Collect extra demand from selectedExtrasJson
+            if (StringUtils.hasText(item.getSelectedExtrasJson())) {
+                Map<Long, Integer> selectedExtraDemand =
+                        parseSelectedExtrasDemand(
+                                item.getSelectedExtrasJson(),
+                                item.getQuantity()
+                        );
+                selectedExtraDemand.forEach(
+                        (extraId, demand) ->
+                                extraDemandTotals.merge(extraId, demand, Integer::sum)
+                );
+            }
+
+            orderItems.add(item);
+        }
+
+        order.setOrderItems(orderItems);
+
+        // ---------------------------------------------------------
+        // SERVER-SIDE PRICING
+        // ---------------------------------------------------------
+
+        double subtotal = orderItems.stream()
+                .mapToDouble(item -> item.getPriceAtTimeOfOrder() * item.getQuantity())
+                .sum();
+
+        // Add extras cost
+        for (OrderItem item : orderItems) {
+            if (StringUtils.hasText(item.getSelectedExtrasJson())) {
+                List<Map<String, Object>> extras =
+                        readJsonValue(
+                                item.getSelectedExtrasJson(),
+                                new TypeReference<>() {},
+                                "Invalid selected extras for product: " + item.getProduct().getName()
+                        );
+                for (Map<String, Object> extra : extras) {
+                    Object priceVal = extra.get("price");
+                    Object qtyVal = extra.get("quantity");
+                    double extraPrice = priceVal instanceof Number ? ((Number) priceVal).doubleValue() : 0.0;
+                    int extraQty = qtyVal instanceof Number ? ((Number) qtyVal).intValue() : 1;
+                    subtotal += extraPrice * extraQty * item.getQuantity();
+                }
+            }
+        }
+
+        double deliveryFee = "DELIVERY".equalsIgnoreCase(request.getDeliveryMethod()) ? 5.0 : 0.0;
+        double discountAmount = 0.0;
+
+        // ---------------------------------------------------------
+        // PROMO CODE
+        // ---------------------------------------------------------
+
+        if (StringUtils.hasText(request.getPromoCode())) {
+            try {
+                kasiKotas.model.PromoCode promo =
+                        promoCodeService.validatePromoCode(request.getPromoCode(), subtotal);
+                discountAmount = promo.isPercentageDiscount()
+                        ? subtotal * (promo.getDiscountAmount() / 100.0)
+                        : promo.getDiscountAmount();
+                discountAmount = Math.min(discountAmount, subtotal);
+            } catch (Exception e) {
+                throw new IllegalArgumentException("Invalid promo code: " + e.getMessage());
+            }
+        }
+
+        double totalAmount = Math.max(0.0, subtotal + deliveryFee - discountAmount);
+
+        order.setSubtotal(subtotal);
+        order.setDeliveryFee(deliveryFee);
+        order.setDiscountAmount(discountAmount);
+        order.setTotalAmount(totalAmount);
+
+        // ---------------------------------------------------------
+        // DUPLICATE CHECK
+        // ---------------------------------------------------------
+
+        List<Order> recentDuplicates = orderRepository.findRecentPotentialDuplicatesByGuest(
+                request.getGuestPhone(),
+                LocalDateTime.now().minusMinutes(15),
+                totalAmount
+        );
+
+        if (!recentDuplicates.isEmpty()) {
+            log.info("[GuestOrder] Returning existing guest order as duplicate for phone: {}", request.getGuestPhone());
+            return recentDuplicates.get(0);
+        }
+
+        // ---------------------------------------------------------
+        // DECREASE PRODUCT STOCK
+        // ---------------------------------------------------------
+
+        for (OrderItem item : orderItems) {
+            boolean stockDecreased;
+            try {
+                stockDecreased = productService.decreaseStock(
+                        item.getProduct().getId(), item.getQuantity()
+                );
+            } catch (PessimisticLockingFailureException ex) {
+                throw new ConcurrencyConflictException(
+                        "High traffic right now. Please try again.", ex
+                );
+            }
+            if (!stockDecreased) {
+                throw new InsufficientStockException(
+                        item.getProduct().getName() + " is sold out. Please remove it or choose another item."
+                );
+            }
+        }
+
+        // ---------------------------------------------------------
+        // DECREASE EXTRA STOCK
+        // ---------------------------------------------------------
+
+        for (Map.Entry<Long, Integer> entry : extraDemandTotals.entrySet()) {
+            Long extraId = entry.getKey();
+            int demand = entry.getValue();
+            if (demand <= 0) {
+                continue;
+            }
+            boolean decremented;
+            try {
+                decremented = extraRepository.decrementStockIfAvailable(extraId, demand) == 1;
+            } catch (PessimisticLockingFailureException ex) {
+                throw new ConcurrencyConflictException(
+                        "High traffic right now. Please try again.", ex
+                );
+            }
+            if (!decremented) {
+                String extraName = extraRepository.findById(extraId)
+                        .map(Extra::getName).orElse("ID " + extraId);
+                throw new InsufficientStockException(
+                        extraName + " is sold out. Please remove it or choose another extra."
+                );
+            }
+        }
+
+        // ---------------------------------------------------------
+        // SET GUEST FIELDS
+        // ---------------------------------------------------------
+
+        order.setGuestName(request.getGuestName());
+        order.setGuestPhone(request.getGuestPhone());
+        order.setGuestEmail(request.getGuestEmail());
+        order.setIsGuestOrder(true);
+
+        // ---------------------------------------------------------
+        // SAVE ORDER
+        // ---------------------------------------------------------
+
+        Order savedOrder = orderRepository.save(order);
+
+        orderItems.forEach(item -> item.setOrder(savedOrder));
+        orderItemRepository.saveAll(orderItems);
+
+        // ---------------------------------------------------------
+        // CREATE PAYMENT (COD)
+        // ---------------------------------------------------------
+
+        paymentService.createPayment(savedOrder, PaymentMethod.COD, savedOrder.getTotalAmount());
+
+        log.info("[GuestOrder] Saved guest order ID: {}, orderNumber: {}", savedOrder.getId(), savedOrder.getOrderNumber());
+
+        return savedOrder;
+    }
+
+    /**
+     * Looks up an order by its human-readable tracking number and returns a limited DTO
+     * with no user/email/payment details.
+     */
+    @Transactional(readOnly = true)
+    public kasiKotas.dto.OrderTrackingDTO trackByOrderNumber(String orderNumber) {
+
+        Order order = orderRepository.findByOrderNumber(orderNumber)
+                .orElseThrow(() -> new IllegalArgumentException("Order not found."));
+
+        // Initialize lazy collections
+        List<OrderItem> items = order.getOrderItems();
+        if (items != null) {
+            items.forEach(item -> {
+                if (item.getProduct() != null) {
+                    item.getProduct().getName();
+                }
+            });
+        }
+
+        List<kasiKotas.dto.OrderTrackingDTO.OrderTrackingItemDTO> itemDTOs =
+                items == null
+                        ? java.util.Collections.emptyList()
+                        : items.stream()
+                                .map(item -> kasiKotas.dto.OrderTrackingDTO.OrderTrackingItemDTO.builder()
+                                        .productName(item.getProduct() != null ? item.getProduct().getName() : null)
+                                        .quantity(item.getQuantity())
+                                        .priceAtTimeOfOrder(item.getPriceAtTimeOfOrder())
+                                        .build())
+                                .collect(java.util.stream.Collectors.toList());
+
+        return kasiKotas.dto.OrderTrackingDTO.builder()
+                .orderNumber(order.getOrderNumber())
+                .status(order.getStatus() != null ? order.getStatus().name() : null)
+                .orderDate(order.getOrderDate())
+                .totalAmount(order.getTotalAmount())
+                .deliveryMethod(order.getDeliveryMethod())
+                .items(itemDTOs)
+                .build();
+    }
+
+    private void validateGuestScheduledDeliveryTime(java.time.LocalDateTime scheduledTime) {
+        java.time.LocalDateTime now = java.time.LocalDateTime.now();
+        java.time.LocalDateTime maxScheduleTime = now.plusDays(7);
+        if (scheduledTime.isBefore(now)) {
+            throw new IllegalArgumentException("Scheduled time must be in the future");
+        }
+        if (scheduledTime.isAfter(maxScheduleTime)) {
+            throw new IllegalArgumentException("Scheduled time can only be set up to 7 days in advance");
+        }
+        int hour = scheduledTime.getHour();
+        if (hour < 18 || hour > 23) {
+            throw new IllegalArgumentException("Scheduled time must be between 18:00 and 23:59");
+        }
     }
 }
