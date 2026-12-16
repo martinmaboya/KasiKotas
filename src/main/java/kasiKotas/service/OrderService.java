@@ -13,6 +13,7 @@ import kasiKotas.repository.UserRepository;
 import kasiKotas.repository.ProductRepository;
 import kasiKotas.repository.ExtraRepository;
 import kasiKotas.repository.ProductExtraRequirementRepository;
+import kasiKotas.repository.SauceRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -72,6 +73,7 @@ public class OrderService {
     private final ProductRepository productRepository;
     private final ExtraRepository extraRepository;
     private final ProductExtraRequirementRepository productExtraRequirementRepository;
+    private final SauceRepository sauceRepository;
     private final EmailService emailService;
     private final ProductService productService;
     private final BankDetailsService bankDetailsService;
@@ -92,6 +94,7 @@ public class OrderService {
             ProductRepository productRepository,
             ExtraRepository extraRepository,
             ProductExtraRequirementRepository productExtraRequirementRepository,
+            SauceRepository sauceRepository,
             EmailService emailService,
             ProductService productService,
             BankDetailsService bankDetailsService,
@@ -106,6 +109,7 @@ public class OrderService {
         this.productRepository = productRepository;
         this.extraRepository = extraRepository;
         this.productExtraRequirementRepository = productExtraRequirementRepository;
+        this.sauceRepository = sauceRepository;
         this.emailService = emailService;
         this.productService = productService;
         this.bankDetailsService = bankDetailsService;
@@ -1538,8 +1542,8 @@ public class OrderService {
             item.setQuantity(itemRequest.getQuantity());
             item.setPriceAtTimeOfOrder(product.getPrice());
             item.setCustomizationNotes(itemRequest.getCustomizationNotes());
-            item.setSelectedExtrasJson(itemRequest.getSelectedExtrasJson());
-            item.setSelectedSaucesJson(itemRequest.getSelectedSaucesJson());
+            item.setSelectedExtrasJson(enrichExtrasJson(itemRequest.getSelectedExtrasJson()));
+            item.setSelectedSaucesJson(enrichSaucesJson(itemRequest.getSelectedSaucesJson()));
             item.setOrder(order);
 
             // Collect extra demand from selectedExtrasJson
@@ -1774,6 +1778,66 @@ public class OrderService {
         int hour = scheduledTime.getHour();
         if (hour < 18 || hour > 23) {
             throw new IllegalArgumentException("Scheduled time must be between 18:00 and 23:59");
+        }
+    }
+
+    /**
+     * Enriches selectedExtrasJson by filling in the name from the database
+     * for any entry where name is missing or blank.
+     * This ensures the admin dashboard always shows extra names, even when
+     * the frontend did not include them in the request payload.
+     */
+    private String enrichExtrasJson(String extrasJson) {
+        if (!StringUtils.hasText(extrasJson)) {
+            return extrasJson;
+        }
+        try {
+            List<Map<String, Object>> extras = objectMapper.readValue(
+                    extrasJson, new TypeReference<>() {});
+            for (Map<String, Object> extra : extras) {
+                Object nameVal = extra.get("name");
+                if (nameVal == null || nameVal.toString().isBlank()) {
+                    Object idVal = extra.get("id");
+                    if (idVal instanceof Number) {
+                        Long extraId = ((Number) idVal).longValue();
+                        extraRepository.findById(extraId)
+                                .ifPresent(e -> extra.put("name", e.getName()));
+                    }
+                }
+            }
+            return objectMapper.writeValueAsString(extras);
+        } catch (Exception e) {
+            log.warn("Could not enrich extras JSON: {}", e.getMessage());
+            return extrasJson;
+        }
+    }
+
+    /**
+     * Enriches selectedSaucesJson by filling in the name from the database
+     * for any entry where name is missing or blank.
+     */
+    private String enrichSaucesJson(String saucesJson) {
+        if (!StringUtils.hasText(saucesJson)) {
+            return saucesJson;
+        }
+        try {
+            List<Map<String, Object>> sauces = objectMapper.readValue(
+                    saucesJson, new TypeReference<>() {});
+            for (Map<String, Object> sauce : sauces) {
+                Object nameVal = sauce.get("name");
+                if (nameVal == null || nameVal.toString().isBlank()) {
+                    Object idVal = sauce.get("id");
+                    if (idVal instanceof Number) {
+                        Long sauceId = ((Number) idVal).longValue();
+                        sauceRepository.findById(sauceId)
+                                .ifPresent(s -> sauce.put("name", s.getName()));
+                    }
+                }
+            }
+            return objectMapper.writeValueAsString(sauces);
+        } catch (Exception e) {
+            log.warn("Could not enrich sauces JSON: {}", e.getMessage());
+            return saucesJson;
         }
     }
 }
