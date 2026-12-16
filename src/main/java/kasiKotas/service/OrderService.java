@@ -1704,6 +1704,20 @@ public class OrderService {
 
         log.info("[GuestOrder] Saved guest order ID: {}, orderNumber: {}", savedOrder.getId(), savedOrder.getOrderNumber());
 
+        // Send confirmation email with tracking link
+        try {
+            emailService.sendGuestOrderConfirmationEmail(
+                    savedOrder.getGuestEmail(),
+                    savedOrder.getGuestName(),
+                    savedOrder.getOrderNumber(),
+                    savedOrder.getTotalAmount(),
+                    savedOrder.getDeliveryMethod()
+            );
+        } catch (Exception e) {
+            log.error("[GuestOrder] Failed to send confirmation email for order {}: {}",
+                    savedOrder.getOrderNumber(), e.getMessage());
+        }
+
         return savedOrder;
     }
 
