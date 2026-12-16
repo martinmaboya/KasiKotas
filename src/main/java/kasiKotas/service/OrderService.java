@@ -1410,6 +1410,10 @@ public class OrderService {
             throw new IllegalArgumentException("Guest phone is required.");
         }
 
+        if (request.getGuestEmail() == null || request.getGuestEmail().isBlank()) {
+            throw new IllegalArgumentException("Guest email is required.");
+        }
+
         if (request.getItems() == null || request.getItems().isEmpty()) {
             throw new IllegalArgumentException("Order must contain at least one item.");
         }
