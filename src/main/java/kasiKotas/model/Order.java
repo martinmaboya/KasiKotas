@@ -36,7 +36,8 @@ public class Order {
 
     // Many-to-one relationship with User
     @ManyToOne(fetch = FetchType.LAZY)
-    @JoinColumn(name = "user_id", nullable = false)
+    // DBA: user_id made nullable (2024) to support guest orders; authenticated orders always have a user
+    @JoinColumn(name = "user_id", nullable = true)
     @JsonIgnoreProperties({
             "hibernateLazyInitializer",
             "handler",
@@ -174,6 +175,22 @@ public class Order {
     @Column(name = "idempotency_key")
     private String idempotencyKey;
 
+    @Column(name = "guest_name")
+    private String guestName;
+
+    @Column(name = "guest_phone")
+    private String guestPhone;
+
+    @Column(name = "guest_email")
+    private String guestEmail;
+
+    @Column(name = "is_guest_order", nullable = false)
+    @Builder.Default
+    private Boolean isGuestOrder = false;
+
+    @Column(name = "order_number", unique = true)
+    private String orderNumber;
+
     @Column(name = "payload_hash", length = 64)
     private String payloadHash;
 
@@ -182,6 +199,13 @@ public class Order {
      */
     @Version
     private Long version;
+
+    @PrePersist
+    protected void generateOrderNumber() {
+        if (this.orderNumber == null) {
+            this.orderNumber = "KK-" + java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd")) + "-" + String.format("%06d", (long)(Math.random() * 1_000_000));
+        }
+    }
 
     /**
      * Order fulfilment statuses.

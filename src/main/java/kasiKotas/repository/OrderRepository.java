@@ -91,4 +91,6 @@ public interface OrderRepository extends JpaRepository<Order, Long> {
            "AND oi.product.id = :productId " +
            "AND (o.status = 'DELIVERED' OR o.status = 'COLLECTED')")
     boolean hasCompletedOrderWithProduct(@Param("userId") Long userId, @Param("productId") Long productId);
+
+    Optional<Order> findByOrderNumber(String orderNumber);
 }
